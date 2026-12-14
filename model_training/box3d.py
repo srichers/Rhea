@@ -5,6 +5,14 @@ from scipy.integrate import lebedev_rule
 pts, weights = lebedev_rule(17)
 pts = torch.tensor(pts, dtype=torch.float32, requires_grad=False)
 weights = torch.tensor(weights, dtype=torch.float32, requires_grad=False)
+def cap_flux_factor(F4: torch.Tensor):
+    """Make a subluminal proxy by shortening each flux vector without changing direction."""
+    n = F4[:,:,:,3:4]
+    F = F4[:,:,:,0:3]
+    fluxmag = torch.sqrt(torch.sum(F**2, dim=3, keepdim=True))
+    safe_fluxmag = torch.where(fluxmag > 0, fluxmag, torch.ones_like(fluxmag))
+    scale = torch.minimum(torch.ones_like(fluxmag), 0.98*n/safe_fluxmag)
+    return torch.cat([F*scale, n], dim=3)
 
 # fluxfac has shape [npoints, nunubar, flavor]
 def get_Z(fluxfac):
