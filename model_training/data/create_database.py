@@ -122,8 +122,8 @@ def final_properties(imax, growthRate, data, dz):
     # get the time interval over which to average
     Ntot = np.sum(F4[3,:,:,0],axis=(0,1))
     F4_initial = F4[:,:,:,0]
-    F4_final = F4_initial * np.NAN
-    F4_final_stddev = F4_initial * np.NAN
+    F4_final = F4_initial * np.nan
+    F4_final_stddev = F4_initial * np.nan
     tmax = t[imax]
     tend = t[-1]
 
@@ -139,9 +139,9 @@ def final_properties(imax, growthRate, data, dz):
         F4_final_stddev = np.std(    F4[:,:,:,i0:i1], axis=(3))
 
         if bad_data(F4_initial, F4_final, F4_final_stddev):
-            F4_initial *= np.NAN
-            F4_final_stddev *= np.NAN
-            F4_final *= np.NAN
+            F4_initial *= np.nan
+            F4_final_stddev *= np.nan
+            F4_final *= np.nan
 
     return F4_initial, F4_final, F4_final_stddev, xplot, y0plot, y1plot
 
@@ -186,15 +186,23 @@ def write_asymptotic_dataset(directory, outfilename):
     dirlist = sorted([ f.path for f in os.scandir(directory) if f.is_dir() ])
     finished_list = [f for f in dirlist if simulation_is_finished(f)]
     print(len(dirlist),"directories")
+
+    if not finished_list:
+        raise ValueError("No finalized simulation directories found in " + directory)
     
     nsims = len(finished_list)
     print(nsims,"finished simulations")
     
     # get the number of flavors
-    data = h5py.File(finished_list[0]+"/reduced0D.h5","r")
-    if "N22(1|ccm)" in data.keys(): nf = 3
-    else: nf = 2
-    data.close()
+    if file_format == "hdf5":
+        with h5py.File(finished_list[0]+"/reduced0D.h5","r") as data:
+            nf = 3 if "N22(1|ccm)" in data.keys() else 2
+    elif file_format == "dat":
+        with open(finished_list[0]+"/reduced0D.dat","r") as data:
+            keys = [header.split(":")[1] for header in data.readline().split()]
+            nf = 3 if "N22(1|ccm)" in keys else 2
+    else:
+        raise ValueError("Unsupported file_format: " + file_format)
     print(str(nf) + " flavors")
     assert(nf==NF)
     
