@@ -88,8 +88,10 @@ def train_asymptotic_model(parms,
             {"params": list(model.TP_activation_stack_F4.parameters()),         "weight_decay": parms["weight_decay_F4"        ]},
             {"params": list(model.TP_activation_stack_growthrate.parameters()), "weight_decay": parms["weight_decay_growthrate"]},
         ]
+        # the heads always have parameters; the trunk has none when nhidden_shared == 0
+        assert len(param_groups[1]["params"]) > 0 and len(param_groups[2]["params"]) > 0, "each head must have parameters"
+        param_groups = [g for g in param_groups if len(g["params"]) > 0]
         ngrouped = sum(sum(p.numel() for p in g["params"]) for g in param_groups)
-        assert(all(len(g["params"]) > 0 for g in param_groups)), "every parameter group must be non-empty"
         assert(ngrouped == sum(p.numel() for p in model.parameters())), "parameter groups must cover every parameter"
         optimizer = parms["op"](param_groups,
                                 lr=parms["learning_rate"],
@@ -384,7 +386,12 @@ def train_asymptotic_model(parms,
             if best_epoch > best_saved_epoch:
                 best_saved_epoch = best_epoch
                 modelbest = copy.deepcopy(model)
-                modelbest.load_state_dict(best_state)
+                # e3nn's generated tensor-product code can register fixed "_tensor_constant"
+                # buffers after best_state was taken (seen with wider trunks). They are
+                # constants, already correct in the deep copy, so only they may be missing.
+                missing, unexpected = modelbest.load_state_dict(best_state, strict=False)
+                assert not unexpected and all("._tensor_constant" in k for k in missing), \
+                    "best_state does not match the model: missing "+str(missing)+" unexpected "+str(unexpected)
                 save_model(modelbest, output_dir+"/modelbest", parms["device"])
                 print("Saved",output_dir+"/modelbest","from epoch",best_epoch, flush=True)
 
