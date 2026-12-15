@@ -145,19 +145,18 @@ class RheaModelHost {
 
     void read_block(int dim_in){
         RheaBlock b{};
-        b.dim_in = dim_in;
-        b.kind   = i32();
-        b.alpha  = f32();
-        if(b.kind == 1){
-            b.eps2       = f32();
-            b.tp_norm    = read_tp();
-            b.tp_normmul = read_tp();
-            for(int i=0; i<4; i++) b.branch[i] = read_tp();
-            b.dim_tp = tps[b.branch[0]].dim_out;
-        } else {
-            for(int i=0; i<4; i++) b.branch[i] = read_linear();
-            b.dim_tp = lins[b.branch[0]].dim_out;
-        }
+        b.dim_in     = dim_in;
+        b.alpha      = f32();
+        b.eps2       = f32();
+        b.dim_z1     = i32();
+        b.dim_z2     = i32();
+        b.lin_mix    = read_linear();
+        b.tp_norm    = read_tp();
+        b.tp_normmul = read_tp();
+        b.tp_mixed   = read_tp();
+        b.dim_tp     = tps[b.tp_mixed].dim_out;
+        if(lins[b.lin_mix].dim_out != b.dim_z1 + b.dim_z2)
+            throw std::runtime_error("a block's mixing Linear does not emit [z1|z2]");
 
         b.is_gate = i32();
         if(b.is_gate){
@@ -182,6 +181,8 @@ class RheaModelHost {
         if(b.dim_in  > T.dim_max)    T.dim_max    = b.dim_in;
         if(b.dim_out > T.dim_max)    T.dim_max    = b.dim_out;
         if(b.dim_tp  > T.dim_tp_max) T.dim_tp_max = b.dim_tp;
+        if(4*b.dim_in > T.dim_cat_max)       T.dim_cat_max = 4*b.dim_in;
+        if(b.dim_z1+b.dim_z2 > T.dim_z_max)  T.dim_z_max   = b.dim_z1 + b.dim_z2;
         blocks.push_back(b);
     }
 
@@ -189,8 +190,10 @@ class RheaModelHost {
         std::ifstream f(filename, std::ios::binary);
         if(!f) throw std::runtime_error("cannot open " + filename);
         d.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        if(d.size() < 8 || std::memcmp(d.data(), "RHEAKOK1", 8) != 0)
-            throw std::runtime_error(filename + " is not a rhea model file");
+        // only the current format (PETP blocks, growth rate box3d*exp(y)) is read; files from
+        // older Rhea versions are refused
+        if(d.size() < 8 || std::memcmp(d.data(), "RHEAKOK3", 8) != 0)
+            throw std::runtime_error(filename + " is not a current rhea model file (RHEAKOK3); re-export it");
         p = 8;
 
         std::memset(&T, 0, sizeof(T));
@@ -243,8 +246,9 @@ class RheaModelHost {
         // box3d needs g[2,NF,npts] and one survival probability per flavor pair
         const int npair = T.NF*(T.NF-1)/2;
         const int box   = T.nnodes*T.npts + npair*T.npts + 64;
+        // must match rhea_scratch
         const int net   = 3*T.nnodes*T.dim_max + 2*T.dim_max + T.NF*T.dim_max + T.dim_max
-                        + 3*T.dim_max + 2*T.dim_tp_max;
+                        + T.dim_cat_max + 3*T.dim_z_max + T.dim_max + 2*T.dim_tp_max;
         T.scratch_floats = (net > box) ? net : box;
         if(T.scratch_floats > RHEA_MAX_SCRATCH)
             throw std::runtime_error("this model needs " + std::to_string(T.scratch_floats) +

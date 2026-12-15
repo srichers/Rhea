@@ -104,7 +104,7 @@ You’ll see parameters along these lines (non-exhaustive):
   - `nhidden_F4`
   - `scalar_activation`, `nonscalar_activation`
   - `nhidden_shared`, `nhidden_growthrate`
-  - `tensor_product_class` (`norm` or `quadratic`)
+  - `mix_irreps1`, `mix_irreps2` (required, no default: sorted irreps strings for the two inputs of each layer's tensor product, used in every layer)
 
 - **Regularization** (set separately for the trunk and each head)
   - `weight_decay_shared`, `weight_decay_F4`, `weight_decay_growthrate`

@@ -25,6 +25,7 @@ checkpoint cannot carry (they have no parameters), so they are supplied and then
 verified, exactly as reexport.py does.
 '''
 import argparse
+import copy
 import os
 import struct
 import sys
@@ -39,19 +40,18 @@ import e3nn.nn
 # path here rather than requiring a cwd, the way ml_read_data.py does for data/.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "..", "..", "model_training"))
-from ml_neuralnet import NeuralNetwork, PETP_Linear, PETP_Quadratic
+from ml_neuralnet import NeuralNetwork
 from reexport import infer_parms, resolve_activation, ACTIVATIONS
 
-MAGIC = b"RHEAKOK1"
+# The one format the C++ side reads: every block is a PETP layer and the growth rate is
+# box3d * exp(y). Only models of the current Rhea version are supported.
+MAGIC = b"RHEAKOK3"
 
 # activation identifiers shared with the C++ side
 ACT_ID = {"identity":0, "silu":1, "sigmoid":2, "tanh":3, "relu":4, "gelu":5}
 
 # tensor product connection modes the exporter understands
 MODE_ID = {"uvw":0, "uuu":1}
-
-TP_LINEAR    = 0
-TP_QUADRATIC = 1
 
 #=========================#
 # little-endian primitives #
@@ -155,8 +155,56 @@ def act_scale(activation):
     assert len(set(scales)) == 1, f"mixed activation normalizations {scales}"
     return scales[0]
 
-def w_block(buf, block, act_scalar, act_gate, w3j_triples):
-    '''One PE_ResidualGatedBlock.
+def plain_mix_linear(tp, irreps_in):
+    '''PETP's mixing Linear, rewritten to read the plain concatenation of the four messages,
+    [x_self | x_flavor | x_nunubar | x_all] (irreps irreps_in each), and to emit [z1 | z2].
+
+    In Python the Linear reads and writes sorted concatenations (one block per irrep type),
+    which saves kernel launches. The C++ evaluator runs a whole cell in one kernel, so it
+    gains nothing from that, and the plain layout spares it the sorting. Both Linears are the
+    same map: the dense matrix is permuted, and each path weight is read back from it in
+    float64, which recovers the float32 weights exactly.
+    '''
+    D = irreps_in.dim
+    lin = copy.deepcopy(tp.mix_pair).double()
+    irreps_z1, irreps_z2 = tp.tp_mixed.irreps_in1, tp.tp_mixed.irreps_in2
+
+    # x_cat[i] = x_plain[src[i]];  z[i] = z_plain[dst[i]]
+    src = [b*D + t for b, start, end in tp.cat_slices for t in range(start, end)]
+    dst = [0]*lin.irreps_out.dim
+    for slices, pos in ((tp.z1_slices, 0), (tp.z2_slices, irreps_z1.dim)):
+        for start, end in slices:
+            for t in range(start, end):
+                dst[t] = pos; pos += 1
+
+    # dense matrices, [out, in]
+    with torch.no_grad():
+        A = lin(torch.eye(lin.irreps_in.dim, dtype=torch.float64)).T
+    A_plain = torch.zeros(lin.irreps_out.dim, 4*D, dtype=torch.float64)
+    A_plain[torch.tensor(dst)[:,None], torch.tensor(src)[None,:]] = A
+
+    plain = e3nn.o3.Linear(irreps_in*4, irreps_z1 + irreps_z2).double()
+    weight = torch.zeros_like(plain.weight)
+    for _, ins, view in plain.weight_views(weight, yield_instruction=True):
+        d_in, d_out = plain.irreps_in[ins.i_in].ir.dim, plain.irreps_out[ins.i_out].ir.dim
+        i0, o0 = plain.irreps_in[:ins.i_in].dim, plain.irreps_out[:ins.i_out].dim
+        u, w = ins.path_shape
+        # the (u, w) path weight multiplies the identity on the irrep's components
+        view.copy_(A_plain[o0:o0 + w*d_out:d_out, i0:i0 + u*d_in:d_in].T / ins.path_weight)
+    with torch.no_grad():
+        plain.weight.copy_(weight)
+
+    # same map, to float64 round-off
+    x = torch.randn(16, 4*D, dtype=torch.float64)
+    with torch.no_grad():
+        z_plain = plain(x)
+        z       = lin(x[:, src])
+    err = float((z_plain[:, dst] - z).abs().max() / z.abs().max())
+    assert err < 1e-12, f"the plain mixing Linear does not reproduce PETP's ({err:.1e})"
+    return plain.float()
+
+def w_block(buf, block, irreps_in, act_scalar, act_gate, w3j_triples):
+    '''One PE_ResidualGatedBlock, whose layer is PETP.
 
     The block output is skip(x) + alpha*gate(tp(x)). The gate and skip paths are written
     with their own irreps rather than a single block output layout, because ml_neuralnet
@@ -165,24 +213,18 @@ def w_block(buf, block, act_scalar, act_gate, w3j_triples):
     regardless, so recording each separately reproduces the checkpoint exactly.
     '''
     tp = block.tp
-    is_quadratic = isinstance(tp, PETP_Quadratic)
-    assert is_quadratic or isinstance(tp, PETP_Linear), type(tp)
-
-    w_i32(buf, TP_QUADRATIC if is_quadratic else TP_LINEAR)
     w_f32(buf, float(block.alpha.detach()))
 
-    if is_quadratic:
-        # NormActivation: norms = Norm(x) (squared), clamp, sqrt, tanh(n)/n, then multiply
-        na = tp.norm_act
-        assert na.normalize and na._eps_squared > 0, "unexpected NormActivation configuration"
-        w_f32(buf, na._eps_squared)
-        w_tensor_product(buf, na.norm.tp,            w3j_triples)
-        w_tensor_product(buf, na.scalar_multiplier,  w3j_triples)
-        for name in ["tp_self","tp_flavor","tp_nunubar","tp_all"]:
-            w_tensor_product(buf, getattr(tp, name), w3j_triples)
-    else:
-        for name in ["lin_self","lin_flavor","lin_nunubar","lin_all"]:
-            w_linear(buf, getattr(tp, name))
+    # PETP: z = [z1 | z2] = Linear(messages); y = TP(z1, NormActivation(z2)).
+    # NormActivation: norms = Norm(x) (squared), clamp, sqrt, tanh(n)/n, then multiply.
+    na = tp.norm_act
+    assert na.normalize and na._eps_squared > 0, "unexpected NormActivation configuration"
+    w_f32(buf, na._eps_squared)
+    w_i32(buf, tp.tp_mixed.irreps_in1.dim, tp.tp_mixed.irreps_in2.dim)
+    w_linear(buf, plain_mix_linear(tp, irreps_in))
+    w_tensor_product(buf, na.norm.tp,           w3j_triples)
+    w_tensor_product(buf, na.scalar_multiplier, w3j_triples)
+    w_tensor_product(buf, tp.tp_mixed,          w3j_triples)
 
     # gate: either e3nn.nn.Gate (scalars + gates + gated) or a plain Activation on scalars
     gate = block.gate
@@ -233,13 +275,19 @@ def w_model(model, act_scalar, act_gate):
 
     body = []
     w_irreps(body, model.irreps_in)
+    # the trunk feeds both heads, so both start at the trunk's output irreps
+    irreps_trunk = model.irreps_in
     for name in ["TP_activation_stack_shared",
                  "TP_activation_stack_growthrate",
                  "TP_activation_stack_F4"]:
         stack = getattr(model, name)
         w_i32(body, len(stack))
+        irreps = irreps_trunk
         for block in stack:
-            w_block(body, block, act_scalar, act_gate, w3j_triples)
+            w_block(body, block, irreps, act_scalar, act_gate, w3j_triples)
+            irreps = block.irreps_out
+        if name == "TP_activation_stack_shared":
+            irreps_trunk = irreps
 
     # header
     buf.append(MAGIC)
@@ -291,8 +339,11 @@ def main():
                         resolve_activation(args.nonscalar_activation))
     model = NeuralNetwork(parms)
     missing, unexpected = model.load_state_dict(old.state_dict(), strict=False)
-    missing    = [k for k in missing    if "w3j" not in k]
-    unexpected = [k for k in unexpected if "w3j" not in k]
+    # Wigner 3j tables and e3nn's generated "_tensor_constant" buffers are constants the
+    # rebuilt model regenerates itself
+    const = lambda k: "w3j" in k or "._tensor_constant" in k
+    missing    = [k for k in missing    if not const(k)]
+    unexpected = [k for k in unexpected if not const(k)]
     assert not missing and not unexpected, (missing[:5], unexpected[:5])
     model.eval()
 

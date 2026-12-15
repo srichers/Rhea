@@ -58,8 +58,10 @@ repository root for what is borrowed and for the MIT notice.
 // bytes apart and every access in the tensor product inner loop is an uncoalesced global
 // transaction; a local array is interleaved across the warp by the compiler. Both caps
 // are checked against the model at load time.
+// 1352 is what the fiducial model (trunk 2x0e+8x1o+2x2e, mix irreps the same) needs; a wider
+// model says at load time what to rebuild with.
 #ifndef RHEA_MAX_SCRATCH
-#define RHEA_MAX_SCRATCH 1088
+#define RHEA_MAX_SCRATCH 1352
 #endif
 
 // largest 2l+1 the evaluator will meet
@@ -88,12 +90,15 @@ struct RheaTP      { int ins_off, n_ins, w_off, dim_out; };
 struct RheaLinIns  { int woff, u, w; float pw; int in_off, in_d, out_off, out_d; };
 struct RheaLin     { int ins_off, n_ins, w_off, dim_out; };
 
+// one PE_ResidualGatedBlock with its PETP layer: z = [z1|z2] = Linear(the four messages),
+// y = TP(z1, NormActivation(z2)), then the gate and the residual
 struct RheaBlock {
-    int   kind;                          // 0 = PETP_Linear, 1 = PETP_Quadratic
     float alpha;
-    float eps2;
-    int   tp_norm, tp_normmul;           // quadratic only
-    int   branch[4];                     // TP indices (quadratic) or Linear indices (linear)
+    float eps2;                          // NormActivation's clamp on the squared norm
+    int   dim_z1, dim_z2;
+    int   lin_mix;                       // Linear: [x_self|x_flavor|x_nunubar|x_all] -> [z1|z2]
+    int   tp_norm, tp_normmul;           // NormActivation's two tensor products
+    int   tp_mixed;                      // TP(z1, NormActivation(z2))
     int   is_gate;
     int   dim_scalars, dim_gates, dim_gated;
     int   act_scalar, act_gate;
@@ -118,6 +123,7 @@ struct RheaTables {
     int conserve_lepton_number, average_heavies;
     int stack_off[4];                    // block ranges: shared, growthrate, F4
     int dim_max, dim_tp_max;
+    int dim_cat_max, dim_z_max;          // largest 4*dim_in and dim_z1+dim_z2 of any block
     int f4_perm[4];                      // F4 head output slot -> xyzt component
     int scratch_floats;                  // what rhea_predict_cell needs, in floats
 };
@@ -216,6 +222,7 @@ RHEA_FN void rhea_eval_linear(const RheaTables& T, int ilin, const float* x, flo
 // division stays finite where an irrep is exactly zero
 RHEA_FN void rhea_norm_activation(const RheaTables& T, const RheaBlock& b,
                                   const float* x, float* out, float* nrm){
+    // x and out have b.dim_z2 floats
     const RheaTP& nt = T.tps[b.tp_norm];
     for(int i=0; i<nt.dim_out; i++) nrm[i] = 0.0f;
     rhea_eval_tp(T, b.tp_norm, x, x, nrm);
@@ -224,7 +231,7 @@ RHEA_FN void rhea_norm_activation(const RheaTables& T, const RheaBlock& b,
         const float n  = sqrtf(n2);
         nrm[i] = tanhf(n)/n;
     }
-    for(int i=0; i<b.dim_in; i++) out[i] = 0.0f;
+    for(int i=0; i<b.dim_z2; i++) out[i] = 0.0f;
     rhea_eval_tp(T, b.tp_normmul, nrm, x, out);
 }
 
@@ -249,7 +256,7 @@ RHEA_FN void rhea_eval_gate(const RheaTables& T, const RheaBlock& b,
 //=====================#
 // scratch layout, in floats. Everything a cell needs from the first block to the last.
 struct RheaScratch {
-    float *cur, *nxt, *stash, *S_f, *S_n, *S_all, *xb, *ga, *nrm, *y, *gts, *box;
+    float *cur, *nxt, *stash, *S_f, *S_n, *S_all, *xb, *z, *ga, *nrm, *y, *go, *gts, *box;
 };
 RHEA_FN RheaScratch rhea_scratch(const RheaTables& T, float* p){
     RheaScratch s;
@@ -260,10 +267,12 @@ RHEA_FN RheaScratch rhea_scratch(const RheaTables& T, float* p){
     s.S_f = p; p += 2*T.dim_max;
     s.S_n = p; p += T.NF*T.dim_max;
     s.S_all= p; p += T.dim_max;
-    s.xb  = p; p += T.dim_max;
-    s.ga  = p; p += T.dim_max;
-    s.nrm = p; p += T.dim_max;
-    s.y   = p; p += T.dim_tp_max;
+    s.xb  = p; p += T.dim_cat_max;       // the four messages, concatenated
+    s.z   = p; p += T.dim_z_max;         // [z1|z2]
+    s.ga  = p; p += T.dim_z_max;         // NormActivation(z2)
+    s.nrm = p; p += T.dim_z_max;
+    s.y   = p; p += T.dim_tp_max;        // the tensor product's output
+    s.go  = p; p += T.dim_max;           // the gate's output
     s.gts = p; p += T.dim_tp_max;
     // box3d finishes before the network touches any of the above, and hands its results
     // back in the caller's locals, so its workspace overlaps them rather than adding to
@@ -294,31 +303,27 @@ RHEA_FN void rhea_block(const RheaTables& T, int iblk, RheaScratch& s){
     for(int a=0; a<2; a++) for(int f=0; f<NF; f++){
         const int z = a*NF+f;
         const float* x = s.cur + z*T.dim_max;
-        float* y = s.y;
-        for(int i=0; i<b.dim_tp; i++) y[i] = 0.0f;
-
-        for(int br=0; br<4; br++){
-            // x_all uses the *undivided* flavor and nunubar messages, so it reduces to
-            // S_all - S_f - S_n + x before its own normalization
-            for(int i=0; i<D; i++){
-                const float S_f = s.S_f[a*T.dim_max+i], S_n = s.S_n[f*T.dim_max+i];
-                switch(br){
-                    case 0: s.xb[i] = x[i];                                    break;
-                    case 1: s.xb[i] = (S_f - x[i]) * inv_f;                    break;
-                    case 2: s.xb[i] = (S_n - x[i]) * inv_n;                    break;
-                    default:s.xb[i] = (s.S_all[i] - S_f - S_n + x[i]) * inv_a; break;
-                }
-            }
-            if(b.kind == 1){
-                rhea_norm_activation(T, b, s.xb, s.ga, s.nrm);
-                rhea_eval_tp(T, b.branch[br], s.xb, s.ga, y);
-            } else {
-                rhea_eval_linear(T, b.branch[br], s.xb, y);
-            }
+        // the four messages [x_self|x_flavor|x_nunubar|x_all], each D floats. x_all uses the
+        // *undivided* flavor and nunubar messages, so it reduces to S_all - S_f - S_n + x
+        // before its own normalization
+        for(int i=0; i<D; i++){
+            const float S_f = s.S_f[a*T.dim_max+i], S_n = s.S_n[f*T.dim_max+i];
+            s.xb[      i] = x[i];
+            s.xb[  D + i] = (S_f - x[i]) * inv_f;
+            s.xb[2*D + i] = (S_n - x[i]) * inv_n;
+            s.xb[3*D + i] = (s.S_all[i] - S_f - S_n + x[i]) * inv_a;
         }
 
+        // PETP: z = [z1|z2] = Linear(messages), y = TP(z1, NormActivation(z2))
+        for(int i=0; i<b.dim_z1+b.dim_z2; i++) s.z[i] = 0.0f;
+        rhea_eval_linear(T, b.lin_mix, s.xb, s.z);
+        rhea_norm_activation(T, b, s.z + b.dim_z1, s.ga, s.nrm);
+        float* y = s.y;
+        for(int i=0; i<b.dim_tp; i++) y[i] = 0.0f;
+        rhea_eval_tp(T, b.tp_mixed, s.z, s.ga, y);
+
         float* out = s.nxt + z*T.dim_max;
-        rhea_eval_gate(T, b, y, s.ga, s.gts);   // gated result lands in s.ga
+        rhea_eval_gate(T, b, y, s.go, s.gts);
 
         // skip(x) + alpha*gate(...). The two paths are added componentwise with whatever
         // irrep order each produced, which is what ml_neuralnet does.
@@ -328,7 +333,7 @@ RHEA_FN void rhea_block(const RheaTables& T, int iblk, RheaScratch& s){
         } else {
             for(int i=0; i<b.dim_out; i++) out[i] = x[i];
         }
-        for(int i=0; i<b.dim_out; i++) out[i] += b.alpha * s.ga[i];
+        for(int i=0; i<b.dim_out; i++) out[i] += b.alpha * s.go[i];
     }
 
     for(int z=0; z<T.nnodes; z++)
@@ -526,7 +531,8 @@ RHEA_FN void rhea_predict_cell(const RheaTables& T, const float* F4_in, float* F
         for(int c=0; c<4; c++) F4_out[z*4+c] = F4n[z*4+c] + dF4[z*4+c];
         for(int i=0; i<4; i++) F4_out[z*4 + T.f4_perm[i]] += y_F4[z*4+i];
     }
-    float gr = gr_box + gr_net;
+    // the network corrects Box3D's growth rate by a factor
+    const float gr = gr_box*expf(gr_net);
 
     if(T.average_heavies){
         for(int a=0; a<2; a++) for(int c=0; c<4; c++){

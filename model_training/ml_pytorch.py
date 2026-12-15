@@ -43,7 +43,6 @@ def build_default_parms():
     parms["random_seed"] = 42
     parms["scalar_activation"] = nn.functional.silu
     parms["nonscalar_activation"] = torch.sigmoid
-    parms["tensor_product_class"] = "linear"
 
     # Coefficients of the two unphysical-state penalties. The F4 and growthrate losses are
     # normalized by the Box3D baseline error and so need no weight of their own. These two
@@ -62,6 +61,11 @@ def build_default_parms():
     # transition layer whenever its width differs from the trunk's. Scalars must come first
     # in each, which is asserted.
     parms["irreps_shared"]     = e3nn.o3.Irreps("4x0e + 4x1o")
+    # irreps of the two mixed features z1, z2 that each layer's tensor product multiplies (required;
+    # sorted and simplified; each block keeps only the irrep types its input has). See PETP in
+    # ml_neuralnet.py. Set together with irreps_shared.
+    parms["mix_irreps1"]       = e3nn.o3.Irreps("4x0e+4x1o")
+    parms["mix_irreps2"]       = e3nn.o3.Irreps("4x0e+4x1o")
     parms["irreps_F4"]         = e3nn.o3.Irreps("4x0e + 4x1o")
     parms["irreps_growthrate"] = e3nn.o3.Irreps("4x0e + 4x1o")
 

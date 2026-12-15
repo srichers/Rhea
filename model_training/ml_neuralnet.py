@@ -13,6 +13,10 @@ from ml_tools import ntotal
 import e3nn.o3
 import e3nn.nn
 import box3d
+from typing import List, Tuple
+
+# irreps of the network input (per nu/nubar and flavor node); see NeuralNetwork.__init__
+IRREPS_NETWORK_INPUT = "1x1o + 1x0e + 1x1o + 1x0e + 1x0e + 1x0e"
 
 # generate the set of permutation equivariant inputs for each node
 def PE_inputs(x):
@@ -30,62 +34,121 @@ def PE_inputs(x):
 
         return x_self, x_flavor, x_nunubar, x_all
 
-# permutation equivariant linear map.
-# All of this block's nonlinearity comes from the Gate that follows it in
-# PE_ResidualGatedBlock; this layer only does the per-branch equivariant linear mixing (and,
-# for transition layers, the irreps_in -> irreps_out projection).
-class PETP_Linear(nn.Module):
-    def __init__(self, irreps_in, irreps_out):
+# Sorted concatenation of several tensors with the given irreps (strings or e3nn Irreps, one per
+# tensor), e.g. the four permutation messages [x_self | x_flavor | x_nunubar | x_all], each with the
+# block input's irreps: 4 x (2x0e+8x1o+2x2e) -> 8x0e+32x1o+8x2e. Blocks of the same irrep type are made
+# adjacent (within a type they keep their input order), so a Linear on the sorted, simplified
+# result needs one contraction per irrep type instead of one per (input block, output block) pair.
+def _sorted_concat(irreps_list: List[e3nn.o3.Irreps]) -> Tuple[e3nn.o3.Irreps, List[Tuple[int, int, int]]]:
+    blocks = []  # (irrep, input index, start, end) of every irrep block of every input
+    for index, irreps in enumerate(irreps_list):
+        start = 0
+        for mul, ir in e3nn.o3.Irreps(irreps):
+            if mul == 0:
+                continue
+            blocks.append((ir, index, start, start + mul * ir.dim))
+            start += mul * ir.dim
+
+    # sort the blocks by the irrep type
+    blocks_sorted = sorted(blocks, key=lambda blk: blk[0])
+
+    # for each block of the concatenation in order, (input index, start, end), the slice of that
+    # input it comes from. _concat_slices(tensors, key) builds the concatenation with a single torch.cat
+    # of views, so the features are copied once (cat + index_select would copy them twice).
+    key = [(index, start, end) for _, index, start, end in blocks_sorted]
+
+    # the sorted, simplified irreps of the concatenation
+    irreps_sorted = e3nn.o3.Irreps([((end - start) // ir.dim, ir) for ir, _, start, end in blocks_sorted]).simplify()
+
+    return irreps_sorted, key
+
+# The reverse of a _sorted_concat key for one input: the (start, end) slices of the sorted
+# concatenation that hold input `index`, in that input's own order. Concatenating them recovers it.
+def _unsort_slices(key: List[Tuple[int, int, int]], index: int) -> List[Tuple[int, int]]:
+    pieces = []  # (start in the input, start in the concatenation, end in the concatenation)
+    offset = 0
+    for j, start, end in key:
+        if j == index:
+            pieces.append((start, offset, offset + end - start))
+        offset += end - start
+    return [(a, b) for _, a, b in sorted(pieces)]
+
+# builds the concatenation described by a _sorted_concat key from the tensors it was made for
+def _concat_slices(parts: List[torch.Tensor], slices: List[Tuple[int, int, int]]):
+    return torch.cat([parts[b][..., s:e] for b, s, e in slices], dim=-1)
+
+# irreps of one set of features (z1 or z2) of a block to be mixed from the input irreps by Linear.
+# A Linear can only map an irrep type to itself, so each block keeps only the
+# types present in its own input.
+def _mixed_message_irreps(irreps_in: e3nn.o3.Irreps, irreps_desired: e3nn.o3.Irreps) -> e3nn.o3.Irreps:
+    # clean the inputs
+    assert irreps_in == irreps_in.sort().irreps.simplify(), "irreps_in must be sorted and simplified"
+    assert irreps_desired == irreps_desired.sort().irreps.simplify(), "irreps_desired must be sorted and simplified"
+    assert irreps_desired.dim > 0, "Desired irreps cannot be empty"
+
+    # keep only the irrep types present in the block input, and assert that at least one is shared
+    available = {ir for _, ir in irreps_in}
+    out = e3nn.o3.Irreps([(mul, ir) for mul, ir in irreps_desired if ir in available])
+    assert out.dim > 0, f"mix irreps {irreps_desired} share no irrep type with the block input {irreps_in}"
+
+    return out
+
+
+# The permutation-equivariant tensor-product layer used by every block.
+# The four permutation messages [x_self | x_flavor | x_nunubar | x_all] are concatenated (one block per
+# irrep type, see _sorted_concat) and a single e3nn Linear maps them to two independent mixes z1, z2
+# (mathematically the same as summing four message-wise Linears, but one kernel instead of four). One
+# tensor product follows: TP(z1, NormActivation(z2)), where NormActivation is z/|z| * tanh(|z|)
+# mix_irreps1 / mix_irreps2 set the irreps of z1 / z2 (see _mixed_message_irreps). Both are required: irreps
+# strings or e3nn Irreps, sorted and simplified, used in every block.
+class PETP(nn.Module):
+    def __init__(self, irreps_in: e3nn.o3.Irreps, irreps_out: e3nn.o3.Irreps, mix_irreps1: e3nn.o3.Irreps, mix_irreps2: e3nn.o3.Irreps):
         super().__init__()
-        self.lin_self    = e3nn.o3.Linear(irreps_in, irreps_out)
-        self.lin_flavor  = e3nn.o3.Linear(irreps_in, irreps_out)
-        self.lin_nunubar = e3nn.o3.Linear(irreps_in, irreps_out)
-        self.lin_all     = e3nn.o3.Linear(irreps_in, irreps_out)
+        irreps_in = e3nn.o3.Irreps(irreps_in)
+        mix_irreps1 = e3nn.o3.Irreps(mix_irreps1)  # accepts irreps strings too
+        mix_irreps2 = e3nn.o3.Irreps(mix_irreps2)
+
+        # store the two mix specs as strings (which survive TorchScript) so reexport.py can rebuild the block
+        self.mix_irreps1 = str(mix_irreps1)
+        self.mix_irreps2 = str(mix_irreps2)
+
+        # concatenate and sort the four permutation messages
+        irreps_cat, self.cat_slices = _sorted_concat([irreps_in] * 4)  # the four permutation messages
+
+        # build the irreps of the two mixed features z1 and z2, keeping only available irreps in irreps_in
+        # (the first block's input, the raw moments, is not sorted, so sort it here)
+        irreps_in_sorted = irreps_in.sort().irreps.simplify()
+        irreps_z1 = _mixed_message_irreps(irreps_in_sorted, mix_irreps1)
+        irreps_z2 = _mixed_message_irreps(irreps_in_sorted, mix_irreps2)
+
+        # Build the irreps list to be output by Linear and the key allowing them to be unsorted into z1 and z2
+        irreps_z, key = _sorted_concat([irreps_z1, irreps_z2])
+        self.z1_slices = _unsort_slices(key, 0)
+        self.z2_slices = _unsort_slices(key, 1)
+
+        # define the three layers that do all the work.
+        self.mix_pair = e3nn.o3.Linear(irreps_cat, irreps_z)
+        self.norm_act = e3nn.nn.NormActivation(irreps_z2, torch.tanh, normalize=True)
+        self.tp_mixed = e3nn.o3.FullyConnectedTensorProduct(irreps_z1, irreps_z2, irreps_out)
 
     # x has shape [nsamples, nunubar, flavor, features]
     def forward(self, x):
-        # compute the inputs to each node
+        # get the four permutation-equivariant messages
         x_self, x_flavor, x_nunubar, x_all = PE_inputs(x)
 
-        # apply the linear maps
-        y_self = self.lin_self(x_self)
-        y_flavor = self.lin_flavor(x_flavor)
-        y_nunubar = self.lin_nunubar(x_nunubar)
-        y_all = self.lin_all(x_all)
+        # concatenate and sort the irreps from the four messages
+        x_cat = _concat_slices([x_self, x_flavor, x_nunubar, x_all], self.cat_slices)
 
-        # sum the contributions
-        y = y_self + y_flavor + y_nunubar + y_all
-        return y
+        # get the two mixed features z1, z2 as a linear combination of the irreps from the messages
+        z = self.mix_pair(x_cat)
+        z1 = torch.cat([z[..., a:b] for a, b in self.z1_slices], dim=-1)
+        z2 = torch.cat([z[..., a:b] for a, b in self.z2_slices], dim=-1)
 
-# permutation equivariant tensor product between irreps and a bounded rescaling of themselves.
-# NormActivation computes x/|x| * tanh(|x|): for large |x| the tanh saturates, so the second argument becomes
-# scale-invariant and the product's growth is capped back to degree 1; for small |x| it reduces to x/|x| * |x| = x.
-class PETP_Quadratic(nn.Module):
-    def __init__(self, irreps_in, irreps_out):
-        super().__init__()
-        self.norm_act   = e3nn.nn.NormActivation(irreps_in, torch.tanh, normalize=True)
-        self.tp_self    = e3nn.o3.FullyConnectedTensorProduct(irreps_in, irreps_in, irreps_out)
-        self.tp_flavor  = e3nn.o3.FullyConnectedTensorProduct(irreps_in, irreps_in, irreps_out)
-        self.tp_nunubar = e3nn.o3.FullyConnectedTensorProduct(irreps_in, irreps_in, irreps_out)
-        self.tp_all     = e3nn.o3.FullyConnectedTensorProduct(irreps_in, irreps_in, irreps_out)
-
-    # x has shape [nsamples, nunubar, flavor, features]
-    def forward(self, x):
-        # compute the inputs to each node
-        x_self, x_flavor, x_nunubar, x_all = PE_inputs(x)
-
-        # compute tensor products against a bounded rescaling of the same tensor
-        y_self = self.tp_self(x_self, self.norm_act(x_self))
-        y_flavor = self.tp_flavor(x_flavor, self.norm_act(x_flavor))
-        y_nunubar = self.tp_nunubar(x_nunubar, self.norm_act(x_nunubar))
-        y_all = self.tp_all(x_all, self.norm_act(x_all))
-
-        # sum the contributions
-        y = y_self + y_flavor + y_nunubar + y_all
-        return y
+        # apply the tensor product of z1 and the normalized, activated z2
+        return self.tp_mixed(z1, self.norm_act(z2))
 
 class PE_ResidualGatedBlock(nn.Module):
-    def __init__(self, irreps_in, irreps_out, act_scalars, act_gates, tensor_product_class, dropout_probability=0):
+    def __init__(self, irreps_in, irreps_out, act_scalars, act_gates, mix_irreps1, mix_irreps2, dropout_probability=0):
         super().__init__()
         # determine the irreps that need to go into gate
         irreps_scalars = irreps_out.filter(lambda mul_ir: mul_ir.ir.l == 0)
@@ -101,7 +164,7 @@ class PE_ResidualGatedBlock(nn.Module):
         # gate, so just activate the scalars directly instead.
         if len(irreps_nonscalars) > 0:
             irreps_gates = e3nn.o3.Irreps(f"{irreps_nonscalars.num_irreps}x0e")
-            self.tp = tensor_product_class(irreps_in, irreps_scalars + irreps_gates + irreps_nonscalars)
+            self.tp = PETP(irreps_in, irreps_scalars + irreps_gates + irreps_nonscalars, mix_irreps1, mix_irreps2)
             self.gate = e3nn.nn.Gate(
                 irreps_scalars = irreps_scalars,
                 act_scalars = [act_scalars] * len(irreps_scalars),
@@ -110,7 +173,7 @@ class PE_ResidualGatedBlock(nn.Module):
                 irreps_gated = irreps_nonscalars,
             )
         else:
-            self.tp = tensor_product_class(irreps_in, irreps_scalars)
+            self.tp = PETP(irreps_in, irreps_scalars, mix_irreps1, mix_irreps2)
             self.gate = e3nn.nn.Activation(irreps_scalars, [act_scalars] * len(irreps_scalars))
 
         # e3nn's Dropout drops whole irreps rather than individual components, and its mask has
@@ -167,7 +230,7 @@ class NeuralNetwork(nn.Module):
         # The input irreps for each node are just the 4 components of F4_in followed by 4 components of F4_box3d
         # the last two scalars are the sorted (min,max) pair of each flavor's two incident
         # Box3D pairwise growth rates - see predict_all
-        self.irreps_in  = e3nn.o3.Irreps("1x1o + 1x0e + 1x1o + 1x0e + 1x0e + 1x0e")
+        self.irreps_in  = e3nn.o3.Irreps(IRREPS_NETWORK_INPUT)
         
         # one y matrix for ndens, one for flux
         # add one extra to predict growth rate
@@ -177,41 +240,44 @@ class NeuralNetwork(nn.Module):
         # append a full layer including linear, activation, and dropout
         def append_full_layer(modules, in_irreps, out_irreps, dropout_probability):
 
-            # select the type of tensor product to use in the gate
-            if parms["tensor_product_class"] == "linear":
-                tensor_product_class = PETP_Linear
-            elif parms["tensor_product_class"] == "quadratic":
-                tensor_product_class = PETP_Quadratic
-            else:
-                assert False, f"Unknown tensor product class {parms['tensor_product_class']}"
+            # every block uses PETP; the mixed-feature irreps are its only options
+            for k in ("mix_irreps1", "mix_irreps2"):
+                assert k in parms and str(parms[k]).strip() != "", \
+                    f"parms['{k}'] must be set to an explicit irreps string (e.g. '2x0e+8x1o+2x2e'); there is no default"
 
             modules.append(PE_ResidualGatedBlock(
                 in_irreps,
                 out_irreps,
                 parms["scalar_activation"   ],
                 parms["nonscalar_activation"],
-                tensor_product_class,
+                parms["mix_irreps1"],
+                parms["mix_irreps2"],
                 dropout_probability
             ))
 
 
         # set up shared layers
+        # nhidden_shared == 0 means no trunk at all: each head reads the input irreps directly,
+        # and with single-layer heads the network has no hidden layer.
         def build_shared(modules_shared):
-            assert(parms["nhidden_shared"] >= 1), "Number of shared hidden layers must be positive"
+            assert(parms["nhidden_shared"] >= 0), "Number of shared hidden layers must not be negative"
+            if parms["nhidden_shared"] == 0:
+                return
             irreps_shared       = parms["irreps_shared"]
             dropout_probability = parms["dropout_shared"]
             append_full_layer(modules_shared, self.irreps_in, irreps_shared, dropout_probability)
             for _ in range(parms["nhidden_shared"]-1):
                 append_full_layer(modules_shared, irreps_shared, irreps_shared, dropout_probability)
+        irreps_trunk_out = parms["irreps_shared"] if parms["nhidden_shared"] > 0 else self.irreps_in
 
         # set up task-specific layers. nhidden_task is the exact number of layers: the first
-        # layer's input is always irreps_shared (from the trunk) and the last layer's output is
+        # layer's input is the trunk's output (irreps_shared, or irreps_in with no trunk) and the last layer's output is
         # always irreps_final (the task's output structure), regardless of nhidden_task - with
         # nhidden_task==1 those are the same layer, and irreps_task goes unused.
         def build_task(modules_task, nhidden_task, irreps_task, irreps_final, dropout_probability):
             assert nhidden_task >= 1, "Number of hidden layers must be positive"
             for i in range(nhidden_task):
-                in_irreps  = parms["irreps_shared"] if i == 0 else irreps_task
+                in_irreps  = irreps_trunk_out if i == 0 else irreps_task
                 out_irreps = irreps_final if i == nhidden_task-1 else irreps_task
                 append_full_layer(modules_task, in_irreps, out_irreps, dropout_probability)
 
@@ -278,8 +344,11 @@ class NeuralNetwork(nn.Module):
         # normalize the inputs by the total density
         F4_in = F4_in / ntot[:,None,None,None]
 
-        # get the Box3D change to F4 (pass lebedev pts/weights registered as buffers)
-        dF4_box3d, pairwise_growthrate_box3d = box3d.mixBox3D_lebedev(F4_in, self.lebedev_pts, self.lebedev_weights)
+        # Box3D is a helper baseline, not a constraint on the actual model input. For
+        # superluminal beam inputs, cap only the proxy passed to Box3D; keep F4_in intact
+        # for the network and as the base state to which its residual is added.
+        F4_box3d = box3d.cap_flux_factor(F4_in)
+        dF4_box3d, pairwise_growthrate_box3d = box3d.mixBox3D_lebedev(F4_box3d, self.lebedev_pts, self.lebedev_weights)
 
         # the fastest growing pair sets the growth rate. Every pair is tested, so a crossing
         # between the heavies is seen. This is invariant under any permutation of the flavors.
@@ -320,7 +389,10 @@ class NeuralNetwork(nn.Module):
             y_F4       = y_F4.reshape((nsims,2,self.NF,4))
             y_F4       = torch.cat([y_F4[:,:,:,1:], y_F4[:,:,:,0:1]], dim=-1)
             F4_out     = F4_in + dF4_box3d + y_F4
-            growthrate = growthrate_box3d + torch.squeeze(y_growthrate)
+            # the network corrects Box3D's growth rate by a factor: y=0 reproduces Box3D exactly, the
+            # prediction stays positive wherever Box3D's is, and is exactly zero where Box3D finds no
+            # crossing, matching the analytic stability flag
+            growthrate = growthrate_box3d * torch.exp(torch.squeeze(y_growthrate))
         else:
             # clone because the conservation enforcement below is in-place
             F4_out     = (F4_in + dF4_box3d).clone()
