@@ -1,0 +1,147 @@
+ml_neuralnet
+============
+
+.. py:module:: ml_neuralnet
+
+.. autoapi-nested-parse::
+
+   Author: Sherwood Richers
+
+   Copyright: GPLv3 (see LICENSE file)
+
+   This file contains the structure of the neural network, including the means of transforming between angular moments and the actual inputs/outputs of the ML model
+
+
+
+Attributes
+----------
+
+.. autoapisummary::
+
+   ml_neuralnet.IRREPS_NETWORK_INPUT
+
+
+Classes
+-------
+
+.. autoapisummary::
+
+   ml_neuralnet.PETP
+   ml_neuralnet.PE_ResidualGatedBlock
+   ml_neuralnet.NeuralNetwork
+
+
+Functions
+---------
+
+.. autoapisummary::
+
+   ml_neuralnet.PE_inputs
+   ml_neuralnet._sorted_concat
+   ml_neuralnet._unsort_slices
+   ml_neuralnet._concat_slices
+   ml_neuralnet._mixed_message_irreps
+
+
+Module Contents
+---------------
+
+.. py:data:: IRREPS_NETWORK_INPUT
+   :value: '1x1o + 1x0e + 1x1o + 1x0e + 1x0e + 1x0e'
+
+
+.. py:function:: PE_inputs(x)
+
+.. py:function:: _sorted_concat(irreps_list: List[e3nn.o3.Irreps]) -> Tuple[e3nn.o3.Irreps, List[Tuple[int, int, int]]]
+
+.. py:function:: _unsort_slices(key: List[Tuple[int, int, int]], index: int) -> List[Tuple[int, int]]
+
+.. py:function:: _concat_slices(parts: List[torch.Tensor], slices: List[Tuple[int, int, int]])
+
+.. py:function:: _mixed_message_irreps(irreps_in: e3nn.o3.Irreps, irreps_desired: e3nn.o3.Irreps) -> e3nn.o3.Irreps
+
+.. py:class:: PETP(irreps_in: e3nn.o3.Irreps, irreps_out: e3nn.o3.Irreps, mix_irreps1: e3nn.o3.Irreps, mix_irreps2: e3nn.o3.Irreps)
+
+   Bases: :py:obj:`torch.nn.Module`
+
+
+   .. py:attribute:: mix_irreps1
+      :value: ''
+
+
+
+   .. py:attribute:: mix_irreps2
+      :value: ''
+
+
+
+   .. py:attribute:: z1_slices
+
+
+   .. py:attribute:: z2_slices
+
+
+   .. py:attribute:: mix_pair
+
+
+   .. py:attribute:: norm_act
+
+
+   .. py:attribute:: tp_mixed
+
+
+   .. py:method:: forward(x)
+
+
+.. py:class:: PE_ResidualGatedBlock(irreps_in, irreps_out, act_scalars, act_gates, mix_irreps1, mix_irreps2, dropout_probability=0)
+
+   Bases: :py:obj:`torch.nn.Module`
+
+
+   .. py:attribute:: irreps_out
+
+
+   .. py:attribute:: dropout
+
+
+   .. py:attribute:: alpha
+
+
+   .. py:method:: forward(x)
+
+
+.. py:class:: NeuralNetwork(parms)
+
+   Bases: :py:obj:`torch.nn.Module`
+
+
+   .. py:attribute:: NF
+
+
+   .. py:attribute:: irreps_in
+
+
+   .. py:attribute:: average_heavies_in_final_state
+
+
+   .. py:attribute:: conserve_lepton_number
+
+
+   .. py:attribute:: TP_activation_stack_shared
+
+
+   .. py:attribute:: TP_activation_stack_growthrate
+
+
+   .. py:attribute:: TP_activation_stack_F4
+
+
+   .. py:method:: convert_y_to_2flavor(y)
+
+
+   .. py:method:: forward(x)
+
+
+   .. py:method:: predict_all(F4_in, use_network: bool = True)
+
+
